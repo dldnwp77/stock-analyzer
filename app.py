@@ -6,7 +6,7 @@ import streamlit as st
 
 st.set_page_config(page_title="WEBGATE 5개년 재고·거래처 분석기", page_icon="📊", layout="wide")
 
-st.title("📊 5개년 ERP 출하 & 3개월 타깃 재고 분석기")
+st.title("📊 5개년 ERP 출하 & 타깃 재고 분석기")
 st.caption("업로드한 파일은 서버에 저장되지 않으며, 브라우저를 닫으면 메모리에서 자동 삭제됩니다.")
 
 # ==========================================================
@@ -22,7 +22,7 @@ with st.sidebar:
     stock_file = st.file_uploader(
         "현재고 파일 (선택, .xlsx / .csv)",
         type=["xlsx", "xls", "csv"],
-        help="품목번호(또는 품목명)와 현재고 수량 열이 있으면 '추가 발주 필요 수량'을 자동 계산합니다.",
+        help="품목번호와 현재고(재고/수량) 열이 있으면 자동으로 차감 계산합니다. 미업로드 시 현재고 0 기준으로 표시됩니다.",
     )
 
     st.divider()
@@ -37,10 +37,50 @@ with st.sidebar:
 
 
 def load_table(uploaded_file):
+    """상위 15행 중 실제 제목 줄을 자동 탐색하고 ERP 유사 컬럼명을 표준화하여 로드"""
     name = uploaded_file.name.lower()
     if name.endswith(".csv"):
-        return pd.read_csv(uploaded_file)
-    return pd.read_excel(uploaded_file)
+        raw = pd.read_csv(uploaded_file, header=None)
+    else:
+        raw = pd.read_excel(uploaded_file, header=None)
+
+    header_keywords = ["일자", "출하일", "매출일", "전표일", "품목명", "품명", "수량", "거래처"]
+    header_idx = 0
+    best_score = -1
+    for i in range(min(15, len(raw))):
+        row_vals = [str(v).strip() for v in raw.iloc[i].tolist() if pd.notna(v)]
+        score = sum(1 for v in row_vals if any(k in v for k in header_keywords))
+        if score > best_score:
+            best_score = score
+            header_idx = i
+
+    df_out = raw.iloc[header_idx + 1:].copy()
+    df_out.columns = [str(c).strip().replace("\n", "") for c in raw.iloc[header_idx].tolist()]
+
+    rename_map = {}
+    for col in df_out.columns:
+        c_clean = col.replace(" ", "")
+        if any(k in c_clean for k in ["출하일자", "매출일자", "전표일자", "일자", "출하일"]):
+            if "일자" not in rename_map.values():
+                rename_map[col] = "일자"
+        elif any(k in c_clean for k in ["거래처명", "고객사명", "거래처", "업체명"]):
+            if "거래처명" not in rename_map.values():
+                rename_map[col] = "거래처명"
+        elif any(k in c_clean for k in ["품목번호", "품목코드", "품번"]):
+            if "품목번호" not in rename_map.values():
+                rename_map[col] = "품목번호"
+        elif any(k in c_clean for k in ["품목명", "품명", "모델명"]):
+            if "품목명" not in rename_map.values():
+                rename_map[col] = "품목명"
+        elif "규격" in c_clean or "사양" in c_clean:
+            if "규격" not in rename_map.values():
+                rename_map[col] = "규격"
+        elif any(k in c_clean for k in ["출하수량", "판매수량", "수량"]):
+            if "수량" not in rename_map.values():
+                rename_map[col] = "수량"
+
+    df_out = df_out.rename(columns=rename_map)
+    return df_out.reset_index(drop=True)
 
 
 def to_excel_bytes(sheets: dict) -> bytes:
@@ -55,9 +95,9 @@ if not erp_files:
     st.info("👈 왼쪽 사이드바에서 **ERP 출하 이력 파일(.xlsx / .csv)**을 올려주세요. (연도별로 나뉜 여러 파일을 한꺼번에 올려도 자동으로 합칩니다.)")
     st.markdown(
         """
-        **필요한 기본 컬럼명:** `일자`, `거래처명`, `품목번호`, `품목명`, `규격`, `수량`
-        - 파일 업로드 후 조건을 바꾸면 결과와 그래프가 즉시 갱신됩니다.
-        - 탭을 닫거나 새로고침하면 데이터는 자동으로 사라집니다.
+        **자동 인식 대상 컬럼:** `일자`, `거래처명`, `품목번호`, `품목명`, `규격`, `수량` (금액 등 다른 열은 자동 무시)
+        - 사이드바의 **목표 재고 개월 수 / 기준 기간 / 버퍼(%)**를 바꾸면 새로고침 없이 즉시 재계산됩니다.
+        - 탭을 닫거나 새로고침하면 데이터는 메모리에서 자동 삭제됩니다.
         """
     )
     st.stop()
@@ -72,17 +112,17 @@ for f in erp_files:
         if "일자" in temp.columns and "품목명" in temp.columns and "수량" in temp.columns:
             dfs.append(temp)
         else:
-            st.warning(f"⚠️ '{f.name}' 파일에 필수 열(`일자`, `품목명`, `수량`) 중 일부가 없어 건너뛰었습니다.")
+            st.warning(f"⚠️ '{f.name}' 파일에서 필수 열(`일자`, `품목명`, `수량`)을 찾지 못해 건너뛰었습니다.")
     except Exception as e:
         st.error(f"❌ '{f.name}' 읽기 실패: {e}")
 
 if not dfs:
-    st.error("분석할 수 있는 ERP 출하 데이터가 없습니다. 컬럼명을 확인해 주세요.")
+    st.error("분석할 수 있는 ERP 출하 데이터가 없습니다. 파일의 컬럼명을 확인해 주세요.")
     st.stop()
 
 df = pd.concat(dfs, ignore_index=True)
 df["일자_dt"] = pd.to_datetime(df["일자"], errors="coerce")
-df["수량_num"] = pd.to_numeric(df["수량"], errors="coerce").fillna(0)
+df["수량_num"] = pd.to_numeric(df["수량"].astype(str).str.replace(",", ""), errors="coerce").fillna(0)
 df = df.dropna(subset=["일자_dt"]).copy()
 df = df[df["품목명"].notna()].copy()
 
@@ -92,7 +132,11 @@ for col in ["거래처명", "품목번호", "품목명", "규격"]:
     df[col] = df[col].fillna("").astype(str).str.strip()
 
 df["연도"] = df["일자_dt"].dt.year
-max_date = df["일자_dt"].max()
+
+# 오늘보다 미래인 오타 날짜가 max_date를 망가뜨리지 않도록 안전 설정
+today = pd.Timestamp.today().normalize()
+valid_dates = df[df["일자_dt"] <= today]["일자_dt"]
+max_date = valid_dates.max() if not valid_dates.empty else df["일자_dt"].max()
 min_date = df["일자_dt"].min()
 total_months = max(1, (max_date.year - min_date.year) * 12 + (max_date.month - min_date.month) + 1)
 
@@ -110,7 +154,8 @@ item_cols = ["품목번호", "품목명", "규격"]
 
 def period_sum(source_df, group_cols, months):
     cutoff = max_date - pd.DateOffset(months=months)
-    return source_df[source_df["일자_dt"] > cutoff].groupby(group_cols)["수량_num"].sum()
+    sub = source_df[(source_df["일자_dt"] >= cutoff) & (source_df["일자_dt"] <= max_date)]
+    return sub.groupby(group_cols)["수량_num"].sum()
 
 t_sum = df.groupby(item_cols)["수량_num"].sum().rename("전체_총출하량")
 s12 = period_sum(df, item_cols, 12).rename("최근12개월_출하량")
@@ -132,6 +177,7 @@ basis_map = {
 selected_col = basis_map[avg_basis]
 buffer_mult = 1 + (safety_buffer_pct / 100.0)
 target_col = f"타깃필요재고({target_months}개월치)"
+order_col = f"추가발주_수량(목표{target_months}개월)"
 
 summary_item[f"기준_월평균({avg_basis})"] = summary_item[selected_col]
 summary_item[target_col] = (summary_item[selected_col] * target_months * buffer_mult).apply(lambda x: int(math.ceil(x)))
@@ -147,7 +193,7 @@ top_buyers = (
 )
 summary_item = summary_item.merge(top_buyers, on=item_cols, how="left")
 
-# 현재고 파일 매칭 (업로드 시)
+# 현재고 파일 매칭 (미업로드 시 기본값 0으로 계산)
 if stock_file is not None:
     try:
         stock_df = load_table(stock_file)
@@ -156,17 +202,31 @@ if stock_file is not None:
             q_col = qty_candidates[0]
             s_clean = stock_df[["품목번호", q_col]].copy()
             s_clean["품목번호"] = s_clean["품목번호"].fillna("").astype(str).str.strip()
-            s_clean["현재고"] = pd.to_numeric(s_clean[q_col], errors="coerce").fillna(0)
+            s_clean["현재고"] = pd.to_numeric(s_clean[q_col].astype(str).str.replace(",", ""), errors="coerce").fillna(0)
             s_grouped = s_clean.groupby("품목번호")["현재고"].sum().reset_index()
             summary_item = summary_item.merge(s_grouped, on="품목번호", how="left")
             summary_item["현재고"] = summary_item["현재고"].fillna(0).astype(int)
-            summary_item["추가발주필요량"] = (summary_item[target_col] - summary_item["현재고"]).clip(lower=0).astype(int)
         else:
             st.sidebar.warning("현재고 파일에 `품목번호`와 `현재고(또는 재고/수량)` 열이 있는지 확인해 주세요.")
+            summary_item["현재고"] = 0
     except Exception as e:
         st.sidebar.error(f"현재고 파일 처리 오류: {e}")
+        summary_item["현재고"] = 0
+else:
+    summary_item["현재고"] = 0
 
-summary_item = summary_item.sort_values(by=target_col, ascending=False).reset_index(drop=True)
+# 목표재고 개월수 기준 추가발주 수량 열 생성 (항상 표시)
+summary_item[order_col] = (summary_item[target_col] - summary_item["현재고"]).clip(lower=0).astype(int)
+
+# 핵심 열을 앞쪽으로 배치
+front_cols = [
+    "품목번호", "품목명", "규격",
+    f"기준_월평균({avg_basis})", target_col, "현재고", order_col,
+    "주요거래처(전체수량)",
+]
+other_cols = [c for c in summary_item.columns if c not in front_cols]
+summary_item = summary_item[front_cols + other_cols]
+summary_item = summary_item.sort_values(by=order_col, ascending=False).reset_index(drop=True)
 
 # 연도별 거래처-품목 피벗
 pivot_cols = ["거래처명", "품목번호", "품목명", "규격"]
@@ -188,14 +248,14 @@ yearly_pivot = yearly_pivot.sort_values(by=["거래처명", "전체합계"], asc
 # ==========================================================
 # 3개 탭 화면 구성
 # ==========================================================
-tab1, tab2, tab3 = st.tabs(["📦 3개월 타깃 재고 & 발주량", "📈 거래처·품목 5년 추이", "🏢 품목별 주요 바이어"])
+tab1, tab2, tab3 = st.tabs(["📦 타깃 재고 & 추가발주", "📈 거래처·품목 5년 추이", "🏢 품목별 주요 바이어"])
 
 with tab1:
     c1, c2 = st.columns([2, 1])
     with c1:
-        item_kw = st.text_input("품목번호 / 품목명 / 규격 검색", key="t1_kw", placeholder="예: KT1080, EDR-HD, 2TB")
+        item_kw = st.text_input("품목번호 / 품목명 / 규격 검색", key="t1_kw", placeholder="예: UHN808P, KT1080, 4TB")
     with c2:
-        only_need_order = st.checkbox("추가 발주 필요 품목만 보기", value=False, disabled=("추가발주필요량" not in summary_item.columns))
+        only_need_order = st.checkbox("추가 발주 필요 품목만 보기", value=False)
 
     view_item = summary_item.copy()
     if item_kw.strip():
@@ -205,8 +265,8 @@ with tab1:
             | view_item["품목명"].str.contains(kw, case=False, na=False)
             | view_item["규격"].str.contains(kw, case=False, na=False)
         ]
-    if only_need_order and "추가발주필요량" in view_item.columns:
-        view_item = view_item[view_item["추가발주필요량"] > 0]
+    if only_need_order:
+        view_item = view_item[view_item[order_col] > 0]
 
     st.dataframe(view_item, use_container_width=True, height=480)
 
@@ -226,7 +286,7 @@ with tab2:
     with col_a:
         buyer_kw = st.text_input("거래처명 검색", key="t2_buyer", placeholder="예: Tenpo, TECHNO")
     with col_b:
-        model_kw = st.text_input("품목명 / 품목번호 / 규격 검색", key="t2_model", placeholder="예: EDR-HD45, NE6110")
+        model_kw = st.text_input("품목명 / 품목번호 / 규격 검색", key="t2_model", placeholder="예: UHN808P, EDR-HD45")
 
     view_pivot = yearly_pivot.copy()
     if buyer_kw.strip():
@@ -241,14 +301,13 @@ with tab2:
 
     if not view_pivot.empty and year_col_names:
         st.subheader("연도별 합계 출하량 추이")
-        chart_series = view_pivot[year_col_names].sum()
-        st.bar_chart(chart_series)
+        st.bar_chart(view_pivot[year_col_names].sum())
 
     st.subheader(f"거래처·품목별 상세 내역 ({len(view_pivot):,}건)")
     st.dataframe(view_pivot, use_container_width=True, height=420)
 
 with tab3:
-    b_model_kw = st.text_input("바이어 비중을 볼 품목명 / 품목번호 검색", key="t3_model", placeholder="예: KT1080PBL-IR48")
+    b_model_kw = st.text_input("바이어 비중을 볼 품목명 / 품목번호 검색", key="t3_model", placeholder="예: UHN808P-H1-V3")
     b_view = buyer_agg.copy()
     if b_model_kw.strip():
         bk = b_model_kw.strip()
